@@ -61,236 +61,292 @@ terraform-fault-injection/
 └── cloud_sql.tf              # Cloud SQL for PostgreSQL
 ```
 
-## AWS DevOps Agent から GCP リソースへの接続方法
+## AWS DevOps Agent から GCP リソースへの接続方法（MCP連携）
 
-AWS上で稼働するDevOps AgentがGCPリソースを解析・監視するには、以下の接続方法があります。
+AWS DevOps AgentはMCP（Model Context Protocol）サーバーの接続をサポートしており、
+GCPのリモートMCPサーバーを登録することで、GCPリソースの監視・調査が可能になります。
 
-### 方法1: Workload Identity Federation（推奨）
+> **参考ドキュメント:**
+> - [Connecting MCP Servers - AWS DevOps Agent](https://docs.aws.amazon.com/devopsagent/latest/userguide/configuring-integrations-and-knowledge-connecting-mcp-servers.html)
+> - [AWS::DevOpsAgent::Association MCPServerConfiguration](https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-properties-devopsagent-association-mcpserverconfiguration.html)
+> - [Cloud Monitoring Remote MCP Server - Google Cloud](https://docs.cloud.google.com/monitoring/docs/use-monitoring-mcp)
+> - [Cloud Logging Remote MCP Server - Google Cloud](https://docs.cloud.google.com/logging/docs/use-logging-mcp)
 
-AWSのIAMロールからGCPサービスアカウントにフェデレーションする方法です。
-シークレットキーの管理が不要で、最もセキュアです。
+---
 
-#### 1. GCP側: Workload Identity Poolの作成
+### 概要: MCP連携アーキテクチャ
 
-```bash
-# Workload Identity Pool を作成
-gcloud iam workload-identity-pools create "aws-devops-agent-pool" \
-  --project="YOUR_GCP_PROJECT_ID" \
-  --location="global" \
-  --display-name="AWS DevOps Agent Pool"
-
-# AWS プロバイダーを追加
-gcloud iam workload-identity-pools providers create-aws "aws-provider" \
-  --project="YOUR_GCP_PROJECT_ID" \
-  --location="global" \
-  --workload-identity-pool="aws-devops-agent-pool" \
-  --account-id="YOUR_AWS_ACCOUNT_ID"
 ```
-
-#### 2. GCP側: サービスアカウントの作成と権限付与
-
-```bash
-# DevOps Agent用サービスアカウントを作成
-gcloud iam service-accounts create devops-agent-sa \
-  --project="YOUR_GCP_PROJECT_ID" \
-  --display-name="DevOps Agent Service Account"
-
-# 必要なロールを付与（読み取り専用）
-gcloud projects add-iam-policy-binding YOUR_GCP_PROJECT_ID \
-  --member="serviceAccount:devops-agent-sa@YOUR_GCP_PROJECT_ID.iam.gserviceaccount.com" \
-  --role="roles/viewer"
-
-gcloud projects add-iam-policy-binding YOUR_GCP_PROJECT_ID \
-  --member="serviceAccount:devops-agent-sa@YOUR_GCP_PROJECT_ID.iam.gserviceaccount.com" \
-  --role="roles/securityReviewer"
-
-# Workload Identity Federation からのアクセスを許可
-gcloud iam service-accounts add-iam-policy-binding \
-  devops-agent-sa@YOUR_GCP_PROJECT_ID.iam.gserviceaccount.com \
-  --project="YOUR_GCP_PROJECT_ID" \
-  --role="roles/iam.workloadIdentityUser" \
-  --member="principalSet://iam.googleapis.com/projects/YOUR_GCP_PROJECT_NUMBER/locations/global/workloadIdentityPools/aws-devops-agent-pool/attribute.aws_role/arn:aws:sts::YOUR_AWS_ACCOUNT_ID:assumed-role/YOUR_DEVOPS_AGENT_ROLE"
-```
-
-#### 3. AWS側: DevOps Agentの環境変数設定
-
-```bash
-# GCP 認証情報の設定ファイル (credential-config.json)
-cat > credential-config.json << 'EOF'
-{
-  "type": "external_account",
-  "audience": "//iam.googleapis.com/projects/YOUR_GCP_PROJECT_NUMBER/locations/global/workloadIdentityPools/aws-devops-agent-pool/providers/aws-provider",
-  "subject_token_type": "urn:ietf:params:aws:token-type:aws4_request",
-  "service_account_impersonation_url": "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/devops-agent-sa@YOUR_GCP_PROJECT_ID.iam.gserviceaccount.com:generateAccessToken",
-  "token_url": "https://sts.googleapis.com/v1/token",
-  "credential_source": {
-    "environment_id": "aws1",
-    "region_url": "http://169.254.169.254/latest/meta-data/placement/availability-zone",
-    "url": "http://169.254.169.254/latest/meta-data/iam/security-credentials",
-    "regional_cred_verification_url": "https://sts.{region}.amazonaws.com?Action=GetCallerIdentity&Version=2011-06-15"
-  }
-}
-EOF
-
-# 環境変数で認証ファイルを指定
-export GOOGLE_APPLICATION_CREDENTIALS="$(pwd)/credential-config.json"
-```
-
-#### 4. Terraform provider設定（マルチクラウド解析時）
-
-```hcl
-# AWS DevOps Agent が GCP リソースも解析する場合
-provider "google" {
-  project     = "YOUR_GCP_PROJECT_ID"
-  region      = "asia-northeast1"
-  credentials = file("credential-config.json")
-}
+┌─────────────────────────────────────┐     ┌──────────────────────────────────────┐
+│         AWS Account                  │     │         Google Cloud Project           │
+│                                      │     │                                        │
+│  ┌─────────────────────────────┐    │     │  ┌──────────────────────────────────┐  │
+│  │   AWS DevOps Agent          │    │     │  │  GCP Remote MCP Servers          │  │
+│  │   (Agent Space)             │────┼─────┼─▶│  - Cloud Monitoring MCP          │  │
+│  │                             │    │     │  │  - Cloud Logging MCP             │  │
+│  │   カスタムMCPサーバー登録:   │    │     │  │  - Database Insights MCP         │  │
+│  │   - GCP Monitoring          │    │     │  │  - GKE MCP                       │  │
+│  │   - GCP Logging             │    │     │  └──────────────────────────────────┘  │
+│  │   - GCP DB Insights         │    │     │                                        │
+│  └─────────────────────────────┘    │     │  ┌──────────────────────────────────┐  │
+│                                      │     │  │  GCPリソース                      │  │
+│  ┌─────────────────────────────┐    │     │  │  - Cloud Run                     │  │
+│  │  GitHub Repository          │    │     │  │  - Cloud SQL                     │  │
+│  │  (DevOpsAgent-GC)           │    │     │  │  - Cloud Load Balancing          │  │
+│  └─────────────────────────────┘    │     │  │  - VPC / Firewall                │  │
+│                                      │     │  └──────────────────────────────────┘  │
+└─────────────────────────────────────┘     └──────────────────────────────────────┘
 ```
 
 ---
 
-### 方法2: サービスアカウントキー（シンプル）
+### Step 1: GCP側 - リモートMCPサーバーの有効化
 
-テスト環境向けのシンプルな接続方法です。キーの管理が必要です。
-
-#### 1. GCP側: サービスアカウントキーの発行
+Google Cloudは以下のリモートMCPサーバーを公式提供しています。
+各APIを有効にすると、対応するMCPエンドポイントが利用可能になります。
 
 ```bash
-# サービスアカウントキーを作成
-gcloud iam service-accounts keys create devops-agent-key.json \
-  --iam-account=devops-agent-sa@YOUR_GCP_PROJECT_ID.iam.gserviceaccount.com
+# 必要なAPIを有効化
+gcloud services enable monitoring.googleapis.com --project=YOUR_GCP_PROJECT_ID
+gcloud services enable logging.googleapis.com --project=YOUR_GCP_PROJECT_ID
+gcloud services enable sqladmin.googleapis.com --project=YOUR_GCP_PROJECT_ID
+gcloud services enable run.googleapis.com --project=YOUR_GCP_PROJECT_ID
+gcloud services enable compute.googleapis.com --project=YOUR_GCP_PROJECT_ID
 ```
 
-#### 2. AWS側: Secrets Managerに保存
+利用可能なGCPリモートMCPサーバー:
+
+| MCP サーバー | 用途 | ドキュメント |
+|-------------|------|-------------|
+| Cloud Monitoring MCP | メトリクス、アラート、ダッシュボード取得 | [docs](https://docs.cloud.google.com/monitoring/docs/use-monitoring-mcp) |
+| Cloud Logging MCP | ログ検索・分析 | [docs](https://docs.cloud.google.com/logging/docs/use-logging-mcp) |
+| Database Insights MCP | Cloud SQLクエリ・システムメトリクス | [docs](https://docs.cloud.google.com/sql/docs/postgres/use-database-insights-mcp) |
+| GKE MCP | GKE/Kubernetesリソースの読み取り | [docs](https://docs.cloud.google.com/kubernetes-engine/docs/how-to/use-gke-mcp) |
+
+---
+
+### Step 2: GCP側 - 認証用サービスアカウントの作成
+
+AWS DevOps AgentがGCP MCPサーバーにアクセスするための認証を設定します。
 
 ```bash
-# AWS Secrets Manager にキーを保存
-aws secretsmanager create-secret \
-  --name "devops-agent/gcp-service-account-key" \
-  --secret-string file://devops-agent-key.json
+# サービスアカウント作成
+gcloud iam service-accounts create devops-agent-mcp \
+  --project="YOUR_GCP_PROJECT_ID" \
+  --display-name="AWS DevOps Agent MCP Access"
 
-# ローカルのキーファイルを削除
-rm devops-agent-key.json
-```
+# 必要なロールを付与
+ROLES=(
+  "roles/monitoring.viewer"
+  "roles/logging.viewer"
+  "roles/cloudsql.viewer"
+  "roles/run.viewer"
+  "roles/compute.viewer"
+)
 
-#### 3. DevOps Agent から使用
-
-```bash
-# Secrets Manager からキーを取得して認証
-export GOOGLE_APPLICATION_CREDENTIALS="/tmp/gcp-key.json"
-aws secretsmanager get-secret-value \
-  --secret-id "devops-agent/gcp-service-account-key" \
-  --query 'SecretString' --output text > $GOOGLE_APPLICATION_CREDENTIALS
-
-# DevOps Agent を実行
-devops-agent analyze ./terraform-fault-injection/ --provider=gcp
+for role in "${ROLES[@]}"; do
+  gcloud projects add-iam-policy-binding YOUR_GCP_PROJECT_ID \
+    --member="serviceAccount:devops-agent-mcp@YOUR_GCP_PROJECT_ID.iam.gserviceaccount.com" \
+    --role="$role"
+done
 ```
 
 ---
 
-### 方法3: Terraform State 連携（リモートステート参照）
+### Step 3: AWS DevOps Agent - MCPサーバーの登録
 
-AWS上のDevOps AgentがGCPのTerraform Stateを直接参照する方法です。
+AWS DevOps AgentのAgent SpaceにGCPのMCPサーバーをカスタムMCPとして登録します。
 
-#### 1. GCP側: Terraform StateをGCSバケットに保存
+#### CLI を使用する場合
 
-```hcl
-# backend.tf (GCP側)
-terraform {
-  backend "gcs" {
-    bucket = "YOUR_GCP_PROJECT_ID-tfstate"
-    prefix = "fault-injection"
-  }
-}
+```bash
+# Step 3a: MCPサーバーを登録（アカウントレベル）
+aws devops-agent register-service \
+  --type MCP \
+  --display-name "GCP Cloud Monitoring" \
+  --mcp-server-details '{
+    "endpointUrl": "https://monitoring.googleapis.com/mcp",
+    "serverName": "gcp-cloud-monitoring"
+  }'
+
+# register-serviceのレスポンスから service-id を取得
+# 例: SERVICE_ID="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+
+# Step 3b: Agent Spaceにアソシエーション作成
+aws devops-agent associate-service \
+  --agent-space-id YOUR_AGENT_SPACE_ID \
+  --service-id $SERVICE_ID \
+  --configuration '{
+    "mcpServer": {
+      "serverName": "gcp-cloud-monitoring",
+      "endpointUrl": "https://monitoring.googleapis.com/mcp",
+      "tools": [
+        "get_time_series",
+        "list_alerting_policies",
+        "get_dashboards"
+      ]
+    }
+  }'
 ```
 
-#### 2. AWS側: GCSバケットへのアクセス設定
-
-```hcl
-# DevOps Agent のTerraformから GCP State を参照
-data "terraform_remote_state" "gcp" {
-  backend = "gcs"
-  config = {
-    bucket      = "YOUR_GCP_PROJECT_ID-tfstate"
-    prefix      = "fault-injection"
-    credentials = file("credential-config.json")
-  }
-}
-```
-
----
-
-### 方法4: GitHub Actions 経由（CI/CD連携）
-
-GitHub ActionsでAWS DevOps AgentとGCPリソースを同時に解析する方法です。
+#### CloudFormation を使用する場合
 
 ```yaml
-# .github/workflows/devops-agent-multicloud.yml
-name: DevOps Agent Multi-Cloud Analysis
+Resources:
+  GCPMonitoringMCPAssociation:
+    Type: AWS::DevOpsAgent::Association
+    Properties:
+      AgentSpaceId: !Ref AgentSpaceId
+      ServiceId: !Ref GCPMonitoringServiceId
+      Configuration:
+        MCPServer:
+          ServerName: "gcp-cloud-monitoring"
+          EndpointUrl: "https://monitoring.googleapis.com/mcp"
+          Description: "Google Cloud Monitoring MCP for GCP resource monitoring"
+          Tools:
+            - "get_time_series"
+            - "list_alerting_policies"
+            - "get_dashboards"
 
-on:
-  push:
-    paths:
-      - 'terraform-fault-injection/**'
+  GCPLoggingMCPAssociation:
+    Type: AWS::DevOpsAgent::Association
+    Properties:
+      AgentSpaceId: !Ref AgentSpaceId
+      ServiceId: !Ref GCPLoggingServiceId
+      Configuration:
+        MCPServer:
+          ServerName: "gcp-cloud-logging"
+          EndpointUrl: "https://logging.googleapis.com/mcp"
+          Description: "Google Cloud Logging MCP for log analysis"
+          Tools:
+            - "list_log_entries"
+            - "get_log_entry"
 
-jobs:
-  analyze:
-    runs-on: ubuntu-latest
-    permissions:
-      id-token: write
-      contents: read
-
-    steps:
-      - uses: actions/checkout@v4
-
-      # AWS認証
-      - uses: aws-actions/configure-aws-credentials@v4
-        with:
-          role-to-assume: arn:aws:iam::YOUR_AWS_ACCOUNT_ID:role/devops-agent-role
-          aws-region: ap-northeast-1
-
-      # GCP認証 (Workload Identity Federation)
-      - uses: google-github-actions/auth@v2
-        with:
-          workload_identity_provider: 'projects/YOUR_GCP_PROJECT_NUMBER/locations/global/workloadIdentityPools/github-pool/providers/github-provider'
-          service_account: 'devops-agent-sa@YOUR_GCP_PROJECT_ID.iam.gserviceaccount.com'
-
-      # DevOps Agent実行（マルチクラウド）
-      - name: Run DevOps Agent
-        run: |
-          devops-agent analyze \
-            --aws-source=../DevOpsAgent-AWS/terraform-fault-injection/ \
-            --gcp-source=./terraform-fault-injection/ \
-            --output=report.json
+  GCPDatabaseInsightsMCPAssociation:
+    Type: AWS::DevOpsAgent::Association
+    Properties:
+      AgentSpaceId: !Ref AgentSpaceId
+      ServiceId: !Ref GCPDBInsightsServiceId
+      Configuration:
+        MCPServer:
+          ServerName: "gcp-database-insights"
+          EndpointUrl: "https://sqladmin.googleapis.com/mcp"
+          Description: "Google Cloud SQL Database Insights MCP"
+          Tools:
+            - "get_query_insights"
+            - "get_system_metrics"
 ```
+
+#### Terraform (awscc provider) を使用する場合
+
+```hcl
+resource "awscc_devopsagent_association" "gcp_monitoring" {
+  agent_space_id = var.agent_space_id
+  service_id     = awscc_devopsagent_service.gcp_monitoring.service_id
+
+  configuration = {
+    mcp_server = {
+      server_name  = "gcp-cloud-monitoring"
+      endpoint_url = "https://monitoring.googleapis.com/mcp"
+      description  = "Google Cloud Monitoring MCP"
+      tools        = ["get_time_series", "list_alerting_policies", "get_dashboards"]
+    }
+  }
+}
+
+resource "awscc_devopsagent_association" "gcp_logging" {
+  agent_space_id = var.agent_space_id
+  service_id     = awscc_devopsagent_service.gcp_logging.service_id
+
+  configuration = {
+    mcp_server = {
+      server_name  = "gcp-cloud-logging"
+      endpoint_url = "https://logging.googleapis.com/mcp"
+      description  = "Google Cloud Logging MCP"
+      tools        = ["list_log_entries", "get_log_entry"]
+    }
+  }
+}
+```
+
+---
+
+### Step 4: GitHub リポジトリの接続
+
+AWS DevOps AgentにこのGitHubリポジトリ（DevOpsAgent-GC）を接続し、
+Terraformコードの解析とデプロイ追跡を有効にします。
+
+```bash
+# GitHub統合が登録済みの前提で、リポジトリをAgent Spaceに接続
+aws devops-agent associate-service \
+  --agent-space-id YOUR_AGENT_SPACE_ID \
+  --service-id YOUR_GITHUB_SERVICE_ID \
+  --configuration '{
+    "github": {
+      "repositoryName": "DevOpsAgent-GC",
+      "ownerName": "MASAKIOKUDA-eng",
+      "ownerType": "USER",
+      "repositoryId": "YOUR_REPO_NUMERIC_ID"
+    }
+  }'
+```
+
+> **Note**: GitHub統合は2段階のプロセスです:
+> 1. アカウントレベルでGitHubを登録（Settings → CI/CD → GitHub → Register）
+> 2. 個別リポジトリをAgent Spaceに接続（上記コマンド）
+>
+> 詳細: [Connecting GitHub - AWS DevOps Agent](https://docs.aws.amazon.com/devopsagent/latest/userguide/connecting-to-cicd-pipelines-connecting-github.html)
+
+---
+
+### Step 5: AWS DevOps Agent から MCP 経由でアクセス
+
+IDE（Kiro, Claude Code, Cursor等）からAWS DevOps AgentのリモートMCPエンドポイントに接続し、
+GCPリソースの状態を調査できます。
+
+```jsonc
+// .kiro/settings/mcp.json or cursor settings
+{
+  "mcpServers": {
+    "aws-devops-agent": {
+      "url": "https://devops-agent.YOUR_REGION.api.aws/mcp/YOUR_AGENT_SPACE_ID",
+      "auth": {
+        "type": "sigv4",
+        "region": "ap-northeast-1",
+        "service": "devops-agent"
+      }
+    }
+  }
+}
+```
+
+> **参考**: [Connect to DevOps Agent remote servers](https://docs.aws.amazon.com/devopsagent/latest/userguide/accessing-devops-agent-connect-to-devops-agent-remote-servers.html)
 
 ---
 
 ### 接続に必要なGCP IAMロール一覧
 
-DevOps Agentの解析に必要な最小権限：
-
-| ロール | 用途 |
-|--------|------|
-| `roles/viewer` | 全リソースの読み取り |
-| `roles/securityReviewer` | セキュリティ設定の確認 |
-| `roles/iam.securityReviewer` | IAMポリシーの確認 |
-| `roles/cloudsql.viewer` | Cloud SQL設定の確認 |
-| `roles/run.viewer` | Cloud Run設定の確認 |
-| `roles/compute.viewer` | VPC/FW/LB設定の確認 |
+| ロール | MCP サーバー | 用途 |
+|--------|-------------|------|
+| `roles/monitoring.viewer` | Cloud Monitoring MCP | メトリクス・アラート読み取り |
+| `roles/logging.viewer` | Cloud Logging MCP | ログ読み取り |
+| `roles/cloudsql.viewer` | Database Insights MCP | Cloud SQL監視 |
+| `roles/run.viewer` | (カスタムMCP) | Cloud Run設定確認 |
+| `roles/compute.viewer` | (カスタムMCP) | VPC/FW/LB設定確認 |
 
 ---
 
-### 接続確認コマンド
+### 接続確認
 
 ```bash
-# GCP認証が正しく設定されているか確認
-gcloud auth application-default print-access-token
+# 1. GCP MCP サーバーへの疎通確認
+curl -H "Authorization: Bearer $(gcloud auth print-access-token)" \
+  "https://monitoring.googleapis.com/v3/projects/YOUR_GCP_PROJECT_ID/timeSeries"
 
-# プロジェクトのリソース一覧が取得できるか確認
-gcloud compute networks list --project=YOUR_GCP_PROJECT_ID
-gcloud run services list --project=YOUR_GCP_PROJECT_ID --region=asia-northeast1
-gcloud sql instances list --project=YOUR_GCP_PROJECT_ID
+# 2. AWS DevOps Agent で GCP リソースの調査を実行
+#    Agent Space Web App または MCP経由で以下のように質問:
+#    「GCPプロジェクトのCloud SQLインスタンスのヘルスチェックを確認して」
+#    「Cloud RunサービスのログからエラーをECS障害と比較して」
 ```
 
 ---
